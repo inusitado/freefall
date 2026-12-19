@@ -19,7 +19,7 @@ from freefall.commands import (
 )
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
-from freefall.safety.gate import SafetyGate, Verdict
+from freefall.safety.gate import SafetyGate, Verdict, terminal_confirm
 from freefall.server.dispatch import WireGate
 
 
@@ -111,3 +111,19 @@ def test_app_confirmation_summary_escapes_the_line_and_target(monkeypatch):
     summary = session.asked["summary"]
     assert "\\r" in summary and "\r" not in summary
     assert summary == 'press return\\r[confirm] wait 1 (button "Delete\\rselected")'
+
+
+def test_terminal_confirmation_escapes_the_reason_as_well_as_the_command(monkeypatch):
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        return "no"
+
+    monkeypatch.setattr("freefall.safety.gate.ask_line", ask)
+    cmd = Command("press", {"keys": ["return"]}, "press return\rwait 1")
+    verdict = Verdict("confirm", 'target is button "Delete\rIgnore\u2028This"')
+    assert asyncio.run(terminal_confirm(cmd, verdict)) is False
+    assert prompts == [
+        '\n[confirm] press return\\rwait 1  (target is button "Delete\\rIgnore\\u2028This"). Run it? [y/N] '
+    ]

@@ -1795,6 +1795,8 @@ _SENSITIVE_FLOOR = re.compile(
     r"\bbank\b|account number|bank account|"
     # one-time and verification codes
     r"security code|verification code|one[- ]time|bestätigungs|bestatigungs|验证码|驗證碼|"
+    r"c[oó]digo (?:de (?:seguran[çc]a|verifica[çc][aã]o|autentica[çc][aã]o)|(?:de )?unico)|"
+    r"n[uú]mero (?:da|de) conta|frase de recupera[çc][aã]o|chave privada|chave secreta|"
     # wallet and account recovery, secrets
     r"seed phrase|seed words|mnemonic|recovery phrase|recovery key|recovery code|"
     r"private key|client secret|secret key|app secret|"
@@ -1809,7 +1811,7 @@ def sensitive_floor_field(text: str) -> bool:
     """A credential, payment, identity or recovery detail in `text`, read the
     four ways `risky` reads it (the floor's narrow `_SENSITIVE_FLOOR` list:
     unambiguous stems only, so a false match never costs a confirmation)."""
-    return any(_SENSITIVE_FLOOR.search(r) for r in readings(text))
+    return any(_SENSITIVE_FLOOR.search(r.replace("_", " ").replace("-", " ")) for r in readings(text))
 
 
 def fast_name_ok(text: str) -> bool:
@@ -2375,7 +2377,7 @@ class SafetyGate:
 
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
+    prompt = f"\n[confirm] {describe_command(cmd)}  ({visible_controls(verdict.reason)}). Run it? [y/N] "
     try:
         async with asyncio.timeout(60):
             # Keys typed before the prompt opened are discarded; a failed

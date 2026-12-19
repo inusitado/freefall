@@ -220,3 +220,22 @@ def test_a_credential_field_does_not_take_the_fast_path():
         assert v.action == "confirm" and not v.fast, (n, name, v.action, v.fast)
     v = asyncio.run(gate.check(parse_line('type #9 "John Doe"', elements=credentials_table())))
     assert v.action == "allow" and v.fast, (v.action, v.fast, v.reason)
+
+
+def test_credential_fields_in_portuguese_and_accessibility_ids_ask():
+    names = (
+        "Número do cartão",
+        "Código de segurança",
+        "Código de verificação",
+        "Número da conta",
+        "Frase de recuperação",
+        "Chave privada",
+        "card_number",
+        "recovery-phrase",
+    )
+    for name in names:
+        table = parse_table(payload(el(1, "AXTextField", "", 2, 14, id=name)))
+        for decider in (None, FakeDecider({"risk": score(0.0)})):
+            gate = SafetyGate(decider, platform="macos")
+            result = asyncio.run(gate.check(parse_line('type #1 "dummy"', elements=table)))
+            assert result.action == "confirm" and not result.fast, (name, result.action)
