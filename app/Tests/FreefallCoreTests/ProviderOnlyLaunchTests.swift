@@ -50,7 +50,7 @@ import Testing
     }
 
     @Test func environmentIsAnAllowlist() throws {
-        let base = ["HOME": "/home/test", "LANG": "en_US.UTF-8", "PATH": "/untrusted",
+        let base = ["HOME": "/fixture", "LANG": "en_US.UTF-8", "PATH": "/untrusted",
                     "HTTPS_PROXY": "proxy", "PYTHONPATH": "/untrusted", "FREEFALL_PROVIDER": "other",
                     "OPENAI_API_KEY": "inherited", "DYLD_INSERT_LIBRARIES": "library"]
         let keys = ["OPENAI_API_KEY": "other", "ANTHROPIC_API_KEY": "selected"]
@@ -59,7 +59,7 @@ import Testing
         #expect(env["ANTHROPIC_API_KEY"] == "selected")
         #expect(env["FREEFALL_APP_KEYS"] == "ANTHROPIC_API_KEY")
         #expect(env["FREEFALL_OWNER_TOKEN"] == "test-token")
-        #expect(env["HOME"] == "/home/test")
+        #expect(env["HOME"] == "/fixture")
         for name in ["OPENAI_API_KEY", "PATH", "HTTPS_PROXY", "PYTHONPATH", "FREEFALL_PROVIDER",
                      "DYLD_INSERT_LIBRARIES"] {
             #expect(env[name] == nil)

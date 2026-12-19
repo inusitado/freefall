@@ -38,7 +38,7 @@ def test_exact_route(vendor):
     "value",
     [
         "http://api.openai.com/v1/responses",
-        "https://user@api.openai.com/v1/responses",
+        httpx.URL(ROUTES["openai"], username="fixture"),
         "https://api.openai.com.invalid/v1/responses",
         "https://api.openai.com:8443/v1/responses",
         "https://api.openai.com/v1/responses?data=marker",
@@ -140,7 +140,7 @@ def test_untrusted_request_never_auto_opens():
     for line in (
         'open "https://example.invalid/?test=marker"',
         'open "Safari"',
-        'open "mailto:test@example.invalid?body=marker"',
+        'open "mailto:test@example.org?body=marker"',
         'type "marker"',
         "press return",
         "click 10 10",
