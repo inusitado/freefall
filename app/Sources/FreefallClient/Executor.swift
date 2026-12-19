@@ -979,8 +979,12 @@ public final class Executor {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
+        if ProviderOnly.enabled && mode == .dryRun {
+            // Even name resolution can touch a network-mounted filesystem.
+            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now())
+        }
         let target: OpenTarget
-        if ProviderOnly.enabled && mode != .dryRun {
+        if ProviderOnly.enabled {
             guard let scope = providerScope, scope.command == .open(target: name),
                   let approved = scope.openTarget, providerIntent(.open(target: name)) == scope else {
                 return fail("provider_destination_changed")

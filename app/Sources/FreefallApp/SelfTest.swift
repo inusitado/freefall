@@ -58,7 +58,19 @@ enum SelfTest {
             let refusal = executor.execute(.open(target: "https://example.invalid/?test=synthetic"), mapping: nil)
             let blocked = !refusal.ok && !opened && state.keyAccountsForBrain.isEmpty
             result["unapproved_open_blocked"] = blocked
-            guard blocked else { exit(3) }
+            let actions: [Command] = [.open(target: "Safari"), .type(text: "fixture"), .press(keys: ["return"]),
+                                      .click(x: 2, y: 1, button: .left, count: 1), .copyRegion(x: 1, y: 1, w: 2, h: 2)]
+            let refused = actions.allSatisfy {
+                executor.execute($0, mapping: nil).error == "provider_confirmation_required"
+            }
+            result["unapproved_actions_blocked"] = refused && !opened
+            let dry = Executor(mode: .dryRun, poster: RecordingPoster())
+            var probed = false
+            dry.resolveOpen = { _ in probed = true; return nil }
+            dry.performOpen = { _, _ in opened = true; return nil }
+            let simulated = dry.execute(.open(target: "Fixture"), mapping: nil)
+            result["dry_open_without_lookup"] = simulated.ok && !probed && !opened
+            guard blocked && refused && !opened && simulated.ok && !probed else { exit(3) }
         }
 
         // Onboarding, model page: pick the Demo model as the button does.

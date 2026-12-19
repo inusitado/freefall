@@ -263,7 +263,8 @@ public final class ClientSession {
 
     /// What this client tells the brain it can do.
     var capabilities: [String] {
-        var c = Freefall.capabilities
+        // AX trees, Live and speech are disabled even if the brain asks.
+        var c = ProviderOnly.enabled ? [] : Freefall.capabilities
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
