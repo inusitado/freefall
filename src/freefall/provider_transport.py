@@ -78,8 +78,12 @@ def _audit(event: str, args: tuple) -> None:
         host, port = args[:2]
         if host == "127.0.0.1":
             return
-        if _vendor in _ROUTES and host == _ROUTES[_vendor][0] and port == 443:
-            return
+        # AnyIO passes the IDNA-encoded ASCII bytes to asyncio. Accept the
+        # exact wire spelling too, without normalizing arbitrary input.
+        if _vendor in _ROUTES and port == 443:
+            expected = _ROUTES[_vendor][0]
+            if host in (expected, expected.encode("ascii")):
+                return
     elif event == "socket.connect":
         sock, address = args
         if (

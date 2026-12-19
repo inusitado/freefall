@@ -102,11 +102,15 @@ def test_real_adapter_only_reaches_its_transport(vendor, monkeypatch):
 def test_socket_backstop(monkeypatch):
     monkeypatch.setattr(policy, "_vendor", "openai")
     policy._audit("socket.getaddrinfo", ("api.openai.com", 443))
+    policy._audit("socket.getaddrinfo", (b"api.openai.com", 443))
     with socket.socket() as sock:
         for event, args in [
             ("socket.connect", (sock, ("192.0.2.1", 443))),
             ("socket.connect", (sock, ("127.0.0.1", 8080))),
             ("socket.getaddrinfo", ("other.invalid", 443)),
+            ("socket.getaddrinfo", (b"api.openai.com.invalid", 443)),
+            ("socket.getaddrinfo", (b"api.openai.com", 80)),
+            ("socket.getaddrinfo", (b"api.anthropic.com", 443)),
             ("socket.bind", (sock, ("0.0.0.0", 8765))),
             ("socket.sendto", (sock, b"data", ("192.0.2.1", 443))),
         ]:
@@ -144,3 +148,29 @@ def test_untrusted_request_never_auto_opens():
         cmd = parse_line(line)
         assert gate.ordered_verdict(cmd, Verdict("allow")).action == "confirm"
         assert gate.ordered_verdict(cmd, Verdict("deny")).action == "deny"
+
+
+@pytest.mark.parametrize("vendor", ROUTES)
+def test_selected_host_reaches_the_resolver_only(monkeypatch, vendor):
+    """Exercise the actual HTTP stack up to its OS resolver boundary."""
+    monkeypatch.setattr(policy, "_vendor", vendor)
+    expected = httpx.URL(ROUTES[vendor]).host
+    lookups = []
+
+    class BeforeDNS(Exception):
+        pass
+
+    def intercept(host, port, *args, **kwargs):
+        policy._audit("socket.getaddrinfo", (host, port))
+        lookups.append((host.decode("ascii") if isinstance(host, bytes) else host, port))
+        raise BeforeDNS
+
+    monkeypatch.setattr(socket, "getaddrinfo", intercept)
+
+    async def exercise():
+        async with httpx.AsyncClient(**policy.client_options()) as client:
+            with pytest.raises(BeforeDNS):
+                await client.post(ROUTES[vendor], json={"text": "fixture"})
+
+    asyncio.run(exercise())
+    assert lookups == [(expected, 443)]
