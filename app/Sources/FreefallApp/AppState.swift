@@ -464,7 +464,14 @@ final class AppState: ObservableObject {
         }
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
-        if let saved = d.string(forKey: "provider") {
+        if ProviderOnly.enabled {
+            let choice = ProviderOnly.initialChoice(saved: d.string(forKey: "provider"),
+                                                     automatic: d.bool(forKey: "providerPickedForMe"))
+            provider = choice
+            model = choice == "Demo" ? "demo" : (d.string(forKey: "model") ?? BrainLaunch.provider(named: choice).defaultModel)
+            if d === UserDefaults.standard { brainURL = Freefall.defaultBrainURL }
+            mode = .background
+        } else if let saved = d.string(forKey: "provider") {
             provider = saved
             model = d.string(forKey: "model") ?? BrainLaunch.provider(named: saved).defaultModel
         } else if Self.existingInstall(d) {
@@ -518,11 +525,25 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
+        if ProviderOnly.enabled {
+            autoStartBrain = true
+            driveConsent = false
+            confirmRisky = true
+            letModelSeeFreefall = false
+            drawingsVisible = false
+            updateDaily = false
+            voiceOn = false
+            speechModel = ""
+            captureMode = .app
+            privateApp = ""
+            companion.memoryEnabled = false
+            HistoryStore.enabled = false
+        }
         tasks = HistoryStore.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
-        consent = Disclosure.Consent.load(stored: d.stringArray(forKey: "disclosureRecipients"),
+        consent = ProviderOnly.enabled ? Disclosure.Consent() : Disclosure.Consent.load(stored: d.stringArray(forKey: "disclosureRecipients"),
                                           legacyAccepted: d.bool(forKey: "disclosureAccepted"),
                                           legacyRecipients: { self.recipients(includeLive: false) })
         if d.object(forKey: "disclosureAccepted") != nil {
@@ -580,7 +601,11 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+        if ProviderOnly.enabled {
+            return Disclosure.recipients(provider: provider, model: model, liveProvider: nil, openAIKey: false,
+                                         brainSpecs: brainReportsSpecs)
+        }
+        return Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
@@ -683,7 +708,8 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        if ProviderOnly.enabled { return BrainLaunch.providerOnlyKey(brainProviderSpec).account.map { [$0] } ?? [] }
+        return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -699,7 +725,7 @@ final class AppState: ObservableObject {
     func checkReadiness(for input: InputReadiness.Input) -> InputReadiness.Problem? {
         let permissions = currentPermissions()
         recordStatus(permissions)
-        guard !quietSessions else { return nil }
+        guard !quietSessions && !(ProviderOnly.enabled && provider == "Demo") else { return nil }
         return InputReadiness.blocking(permissions, for: input)
     }
 
@@ -736,6 +762,24 @@ final class AppState: ObservableObject {
     private var connectionAttempt = UUID()
 
     /// Start the local brain if needed (and allowed), then open the session.
+    func disconnectProtected() {
+        connectionAttempt = UUID()
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAttempt = 0
+        pendingText.removeAll()
+        session?.close()
+        session = nil
+        brain.stop()
+        status = .off
+        consent = Disclosure.Consent()
+        brainReportsSpecs = []
+        tasks = []
+        answer = nil
+        draft = ""
+        brainNote = nil
+    }
+
     func connect() {
         reconnectWork?.cancel()  // a connect now replaces a scheduled retry
         reconnectWork = nil
@@ -754,6 +798,15 @@ final class AppState: ObservableObject {
             needsDisclosure = true
             showDisclosure()
             return
+        }
+        if ProviderOnly.enabled {
+            guard autoStartBrain, BrainLaunch.providerOnlyEndpoint(brainURL) != nil,
+                  BrainLaunch.providerOnlyKey(brainProviderSpec).valid,
+                  brainProviderSpec == "fake:demo" || captureMode == .screen || sharedApp != nil else {
+                status = .off
+                failPending("Escolha um provedor e a área a compartilhar.")
+                return
+            }
         }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
             let why = "Enter a valid ws:// or wss:// address in Settings > Brain."
@@ -930,7 +983,21 @@ final class AppState: ObservableObject {
         // Push to talk's last path: Apple's speech, on this Mac only.
         cfg.onDeviceSpeech = AppleOnDeviceSpeech()
         cfg.speechLocale = SpeechFallback.locale(voiceLanguage: voiceLanguage)
-        if quietSessions || firstLook {
+        if ProviderOnly.enabled {
+            cfg.confirmCountdown = 10
+            cfg.expectedProvider = brainProviderSpec
+            cfg.confirmations = true
+            cfg.driveConsent = false
+            cfg.speech = nil
+            cfg.speechKey = { nil }
+            cfg.onDeviceSpeech = nil
+            cfg.speakLive = false
+            if brainProviderSpec == "fake:demo" {
+                cfg.captureMode = .screen
+                cfg.targetApp = nil
+            }
+        }
+        if quietSessions || firstLook || (ProviderOnly.enabled && brainProviderSpec == "fake:demo") {
             cfg = Self.withoutCapture(cfg, drawOnScreen: !quietSessions)
         }
         let s = ClientSession(config: cfg, overlay: overlay)
@@ -1299,6 +1366,7 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
+        guard !ProviderOnly.enabled else { return }
         if on == live { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
@@ -1343,6 +1411,7 @@ final class AppState: ObservableObject {
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
+        guard !ProviderOnly.enabled else { return }
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
@@ -1480,6 +1549,7 @@ final class AppState: ObservableObject {
     var memoryContext: String { companion.memoryEnabled ? memory.context() : "" }
 
     func sendMemory() {
+        guard !ProviderOnly.enabled else { return }
         guard status == .connected else { return }
         session?.setMemory(memoryContext)
     }
@@ -1495,7 +1565,7 @@ final class AppState: ObservableObject {
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
-        if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
+        if !ProviderOnly.enabled && MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }

@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let appMenu = NSMenu()
         updateItem.target = updates
         updateItem.action = #selector(UpdateController.menuAction)
-        appMenu.addItem(updateItem)
+        if !ProviderOnly.enabled { appMenu.addItem(updateItem) }
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Freefall", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
@@ -73,9 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.popover.performClose(nil)
             u?.menuAction()
         }
-        updates = u
+        if !ProviderOnly.enabled {
+            updates = u
+            u.start()
+        }
         installMenu()
-        u.start()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = StatusIcon.image(running: false)
         item.button?.target = self
@@ -109,7 +111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
-        if !state.onboarded {
+        if ProviderOnly.enabled {
+            state.showDisclosure = { [weak self] in self?.show("settings") }
+            state.openUpdate = {}
+            show("settings")
+        } else if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
         } else {
@@ -288,10 +294,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var taken: [String] = []
         let talk = state.companion.talk
         refreshIndicator()  // the tooltip names the chosen talk shortcut
-        let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
+        if !ProviderOnly.enabled {
+            let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
                        down: { [weak self] in self?.state.startListening() },
                        up: { [weak self] in self?.state.stopListening() })
-        if h.registered { hotkey = h } else { taken.append(talk.display) }
+            if h.registered { hotkey = h } else { taken.append(talk.display) }
+        }
         if let stop = state.companion.stop {
             let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
                            down: { [weak self] in self?.state.stop() }, up: {})
@@ -407,7 +415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let w = AppWindows.make(name, state: state) { [weak self] in
             self?.windows[name]?.close()
-            if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
+            if ProviderOnly.enabled { self?.openCommandBox() }
+            else if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
         }
         w.isReleasedWhenClosed = false
         w.center()
@@ -423,6 +432,8 @@ enum AppWindows {
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
         var title = "Freefall"
         switch name {
+        case _ where ProviderOnly.enabled && ["settings", "onboarding", "disclosure"].contains(name):
+            view = AnyView(ProviderOnlyView(state: state, done: onboardingDone))
         case "onboarding":
             // A first run picks up where it left off (a relaunch for Screen
             // Recording); Run onboarding again starts from the agent page.
@@ -450,11 +461,11 @@ enum AppWindows {
         let w = NSWindow(contentViewController: host)
         w.styleMask = style
         w.title = title
-        if name == "onboarding" {
+        if name == "onboarding" && !ProviderOnly.enabled {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
         }
-        if name == "settings" || name == "history" {
+        if (name == "settings" && !ProviderOnly.enabled) || name == "history" {
             // Quiet chrome like the mock: no visible title, content runs under the bar.
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true

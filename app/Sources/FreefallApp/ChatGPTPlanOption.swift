@@ -88,6 +88,7 @@ extension AppState {
     /// The trusted `codex` on this Mac and the trimmed environment it runs
     /// with (no keys, trusted PATH folders only); nil when it is not installed.
     static func codexLaunch() -> CodexLaunch? {
+        guard !ProviderOnly.enabled else { return nil }
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let nvm = (try? FileManager.default.contentsOfDirectory(atPath: home + "/.nvm/versions/node"))?
@@ -241,6 +242,7 @@ extension AppState {
     /// each with its own deadline. Only categories are kept; no credential
     /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
     func checkAgentAccounts() {
+        guard !ProviderOnly.enabled else { return }
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })

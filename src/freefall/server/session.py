@@ -25,7 +25,7 @@ from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
-from ..commands import PIXELS
+from ..commands import MUTATING, PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
@@ -36,7 +36,7 @@ from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
-from ..safety.gate import TypedLine
+from ..safety.gate import TypedLine, Verdict
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
@@ -255,6 +255,16 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+
+
+class ProviderOnlyGate(WireGate):
+    """Ask for every mutating action in a restricted live session."""
+
+    def ordered_verdict(self, cmd, verdict):
+        verdict = super().ordered_verdict(cmd, verdict)
+        if verdict.action == "allow" and cmd.verb in MUTATING:
+            return Verdict("confirm", "provider-only requires confirmation")
+        return verdict
 
 
 class Session:
@@ -481,7 +491,7 @@ class Session:
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
-        elif asked is False and self.owner:
+        elif asked is False and self.owner and not getattr(self.cfg, "provider_only", False):
             self.confirmations = False  # only the app that started the brain turns them off
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:
@@ -526,6 +536,8 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if kind == 2 and getattr(self.cfg, "provider_only", False):
+            raise ValueError("audio unavailable in provider-only mode")
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
@@ -985,6 +997,7 @@ class Session:
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
+        self.check_restricted_selection(provider, decider)
         if model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:
@@ -1002,7 +1015,7 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(self, decision),
+            gate=(ProviderOnlyGate if getattr(cfg, "provider_only", False) else WireGate)(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
@@ -1097,6 +1110,7 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        self.check_restricted_selection(provider, decider)
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1439,11 +1453,20 @@ class Session:
         """A client's drive_consent is a request (public #958): the app that
         started the brain sets it, any other client gets Drive only when the
         brain's own config allows it, and every client can withhold it."""
-        if asked is not True:
+        if getattr(self.cfg, "provider_only", False) or asked is not True:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
+    def check_restricted_selection(self, provider=None, decider=None):
+        if getattr(self.cfg, "provider_only", False):
+            if provider is not None and provider != self.cfg.provider:
+                raise ValueError("provider changes are disabled")
+            if decider is not None and decider != self.cfg.decider:
+                raise ValueError("decider changes are disabled")
+
     async def live_start(self, provider=None, speak=False):
+        if getattr(self.cfg, "provider_only", False):
+            raise ValueError("live unavailable in provider-only mode")
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
         if self.live is not None or self.guard_tripped():
@@ -1712,6 +1735,8 @@ class Session:
             await self.stop(False)
 
     async def call(self, op, **args):
+        if getattr(self.cfg, "provider_only", False):
+            raise ValueError("external control unavailable in provider-only mode")
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:

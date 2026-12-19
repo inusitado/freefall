@@ -287,6 +287,13 @@ def ws_logger() -> logging.Logger:
 
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
+    if getattr(cfg, "provider_only", False):
+        if host != "127.0.0.1" or not hub.owner_only:
+            raise ValueError("provider-only requires loopback and app ownership")
+        # No control socket or discovery file in this mode.
+        async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+            await asyncio.Future()
+        return
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import CryptoKit
 import FreefallCore
 
 /// What happened when one command ran.
@@ -41,6 +42,74 @@ public struct ExecOutcome: Sendable {
         var o: [String: JSONValue] = ["via": .string(via)]
         for (k, v) in observed { o[k] = .string(v) }
         return .object(o)
+    }
+}
+
+/// The effective destination presented to the user. The process identity prevents
+/// approval being reused after a target exits and its pid is recycled.
+struct ProviderIntent: Equatable {
+    let command: Command
+    let destination: String
+    let process: ProcessIdentity?
+    let openTarget: OpenTarget?
+    var clipboardDigest: Data? = nil
+    var focused: ElementSnapshot? = nil
+}
+
+final class ProviderApproval {
+    fileprivate let intent: ProviderIntent
+    private let lock = NSLock()
+    private var consumed = false
+    fileprivate init(_ intent: ProviderIntent) { self.intent = intent }
+    fileprivate func consume() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !consumed else { return false }
+        consumed = true
+        return true
+    }
+}
+
+/// Fail closed for new commands. These cases have no effect outside Freefall.
+enum ProviderInputPolicy {
+    static func needsApproval(_ command: Command) -> Bool {
+        switch command {
+        case .wait, .inspect, .say, .done, .note, .taskAdd, .taskActivate, .taskDone,
+             .pointAt, .pointElement, .draw, .clearInk: return false
+        default: return true
+        }
+    }
+
+    static func supported(_ command: Command, mode: InputMode) -> Bool {
+        if !needsApproval(command) { return true }
+        if mode != .background && mode != .drive { return false }
+        switch command {
+        case .open, .copyRegion: return true
+        default: break
+        }
+        // HID input and held input can affect a different window later.
+        guard mode == .background else { return false }
+        switch command {
+        case .hold, .holdMouse, .release, .releaseMouse: return false
+        case .press(let keys):
+            // System shortcuts can escape the target even when posted to a pid.
+            return keys.count == 1 && !keys.contains(where: {
+                let k = Keys.normalize($0) ?? $0.lowercased()
+                return ["cmd", "control", "option", "shift", "fn", "globe"].contains(k)
+                    || k.hasPrefix("right") || k.hasPrefix("f") && Int(k.dropFirst()) != nil
+            })
+        case .type(let text), .typeElement(_, let text):
+            return text.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "\u{2028}\u{2029}"))) == nil
+        default: return true
+        }
+    }
+
+    /// Render all user-controlled text visibly, including bidi and invisible
+    /// characters. The confirmation view scrolls rather than truncating it.
+    static func visible(_ text: String) -> String {
+        text.unicodeScalars.map { scalar in
+            (32...126).contains(scalar.value) ? String(scalar) : String(format: "\\u{%X}", scalar.value)
+        }.joined()
     }
 }
 
@@ -228,7 +297,86 @@ public final class Executor {
 
     // MARK: - Target resolution
 
+    // Accessed on the session's serial work queue only. A permit is scoped to
+    // one synchronous execution, including its internal AX/event fallbacks.
+    private var providerScope: ProviderIntent?
+
+    static func clipboardDigest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+    func providerIntent(_ command: Command, clipboard: Data? = nil) -> ProviderIntent? {
+        guard ProviderInputPolicy.supported(command, mode: mode), held.isEmpty else { return nil }
+        if case .open(let name) = command {
+            let target: OpenTarget?
+            do {
+                if let url = try OpenTarget.linkURL(name) {
+                    if targetApp != nil {
+                        guard url.scheme?.lowercased() != "mailto", let browser = targetBrowser() else { return nil }
+                        target = .link(url: url, browser: browser)
+                    } else {
+                        guard let handler = defaultHandler(url) else { return nil }
+                        target = .link(url: url, browser: handler)
+                    }
+                } else {
+                    // Never probe an arbitrary filesystem or automount path before consent.
+                    guard !name.contains("/"), !name.hasPrefix("~"), !name.contains(":") else { return nil }
+                    target = resolveOpen(name)
+                }
+            } catch { return nil }
+            guard let target else { return nil }
+            let destination: String
+            switch target {
+            case .link(let url, let browser): destination = "Link: \(url.absoluteString)" + (browser.map { " · \($0.path)" } ?? "")
+            case .app(let path): destination = "Aplicativo: \(path)"
+            case .folder(let path): destination = "Finder: \(path)"
+            }
+            return ProviderIntent(command: command, destination: destination, process: nil, openTarget: target)
+        }
+        if case .copyRegion = command {
+            guard let clipboard, !clipboard.isEmpty, clipboard.count <= Self.maxClipboardPNG,
+                  clipboard.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { return nil }
+            return ProviderIntent(command: command, destination: "Área de transferência do macOS",
+                                  process: nil, openTarget: nil, clipboardDigest: Self.clipboardDigest(clipboard))
+        }
+        guard let process = keyTarget(), process.pid != ownPID, targetAlive(process),
+              let app = NSRunningApplication(processIdentifier: process.pid), let url = app.bundleURL else { return nil }
+        var focused: ElementSnapshot?
+        switch command {
+        case .type, .press:
+            guard let node = AXNode.application(pid: process.pid).focused,
+                  let snapshot = ElementReader.snapshot(node) else { return nil }
+            focused = snapshot
+        default: break
+        }
+        let focusDescription = focused.map { "\nCampo ou controle: \($0.role) · \($0.name)" } ?? ""
+        return ProviderIntent(command: command, destination: "\(url.path) (PID \(process.pid))" + focusDescription,
+                              process: process, openTarget: nil, focused: focused)
+    }
+
+    /// Called on the work queue after the native confirmation. Re-resolve the
+    /// destination and refuse if the app, URL, mode or command changed.
+    func performApproved(_ approval: ProviderApproval?, command: Command, clipboard: Data? = nil,
+                         _ body: () -> ExecOutcome) -> ExecOutcome {
+        guard ProviderOnly.enabled, mode != .dryRun, mode != .guide,
+              ProviderInputPolicy.needsApproval(command) else { return body() }
+        guard let approval, approval.intent.command == command,
+              providerIntent(command, clipboard: clipboard) == approval.intent, providerScope == nil,
+              approval.consume() else {
+            return ExecOutcome(ok: false, error: "provider_confirmation_required", via: "none")
+        }
+        providerScope = approval.intent
+        defer { providerScope = nil }
+        return body()
+    }
+
+    private func providerAllowed(_ command: Command) -> Bool {
+        !ProviderOnly.enabled || mode == .dryRun || mode == .guide || !ProviderInputPolicy.needsApproval(command)
+            || (providerScope?.command == command && (providerScope?.process.map(targetAlive) ?? true))
+    }
+
     public func targetPID(at point: CGPoint?) -> pid_t? {
+        if ProviderOnly.enabled, let process = providerScope?.process {
+            return targetAlive(process) ? process.pid : nil
+        }
         if let name = targetApp {
             return Apps.find(name)?.processIdentifier
         }
@@ -252,7 +400,17 @@ public final class Executor {
     /// the confirmation pill.
     var injected = InjectedInput.shared
 
+    private func derived(_ command: Command, _ body: () -> ExecOutcome) -> ExecOutcome {
+        guard let previous = providerScope else { return body() }
+        providerScope = ProviderIntent(command: command, destination: previous.destination,
+                                     process: previous.process, openTarget: previous.openTarget,
+                                     focused: previous.focused)
+        defer { providerScope = previous }
+        return body()
+    }
+
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        guard providerAllowed(cmd) else { return ExecOutcome(ok: false, error: "provider_confirmation_required", via: "none") }
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -441,7 +599,8 @@ public final class Executor {
         // AX first.
         switch preferAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
-            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+            if let p = cursor, let hit = app.elementOrDeepest(at: p),
+               !ProviderOnly.enabled || hit.pid == pid {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
             }
         case .type(let text):
@@ -481,6 +640,7 @@ public final class Executor {
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
+            if ProviderOnly.enabled && n.pid != providerScope?.process?.pid { return nil }
             if n.isText {
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
@@ -675,6 +835,7 @@ public final class Executor {
     /// Return confirms and Escape cancels the focused element when it supports it.
     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
         guard let f = app.focused else { return nil }
+        if ProviderOnly.enabled && f.pid != providerScope?.process?.pid { return nil }
         let action: String
         switch key {
         case "return": action = kAXConfirmAction
@@ -766,7 +927,14 @@ public final class Executor {
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
         let target: OpenTarget
-        do {
+        if ProviderOnly.enabled && mode != .dryRun {
+            guard let scope = providerScope, scope.command == .open(target: name),
+                  let approved = scope.openTarget, providerIntent(.open(target: name)) == scope else {
+                return fail("provider_destination_changed")
+            }
+            target = approved
+        } else {
+            do {
             if let url = try OpenTarget.linkURL(name) {
                 var browser: URL?
                 if targetApp != nil {
@@ -784,6 +952,7 @@ public final class Executor {
             return fail(error.rawValue)
         } catch {
             return fail("open_invalid_url")
+            }
         }
         let kind: String
         switch target {
@@ -791,16 +960,17 @@ public final class Executor {
             kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
         case .app(let path):
             kind = "app"
-            if !isTargetApp(path) { return fail("off_target_app") }
+            if !ProviderOnly.enabled && !isTargetApp(path) { return fail("off_target_app") }
         case .folder:
             kind = "folder"
-            if targetApp != nil { return fail("off_target_app") }
+            if !ProviderOnly.enabled && targetApp != nil { return fail("off_target_app") }
         }
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
+        if ProviderOnly.enabled && providerScope?.openTarget != target { return fail("provider_destination_changed") }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        if let err = performOpen(target, ProviderOnly.enabled || mode == .drive) { return fail(err) }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -851,6 +1021,12 @@ public final class Executor {
     /// `copy X Y W H`: the picture the brain sent with the command goes to the
     /// clipboard. No input events. Dry-run reports only; Guide refuses.
     public func copyPicture(_ png: Data?) -> ExecOutcome {
+        if ProviderOnly.enabled && mode != .dryRun && mode != .guide {
+            guard case .copyRegion? = providerScope?.command, let png,
+                  providerScope?.clipboardDigest == Self.clipboardDigest(png) else {
+                return ExecOutcome(ok: false, error: "provider_confirmation_required", via: "none")
+            }
+        }
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         if mode == .guide { return fail(Self.guideRefusal) }
         guard let png, !png.isEmpty, png.count <= Self.maxClipboardPNG,
@@ -899,6 +1075,7 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
+        guard providerAllowed(cmd) else { return ExecOutcome(ok: false, error: "provider_confirmation_required", via: "none") }
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -909,6 +1086,9 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        if ProviderOnly.enabled && mode != .dryRun && mode != .guide && !cmd.isShow {
+            guard providerScope?.process?.pid == pid else { return fail("provider_destination_changed") }
+        }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
@@ -943,8 +1123,10 @@ public final class Executor {
                 return fail("no_frame_mapping")
             }
             switch c {
-            case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
-            default: return execute(c, mapping: m)
+            case .click:
+                let derivedCommand = Command.click(x: shot.x, y: shot.y, button: .left, count: 1)
+                return derived(derivedCommand) { execute(derivedCommand, mapping: m) }
+            default: return derived(c) { execute(c, mapping: m) }
             }
         }
 
@@ -1012,7 +1194,7 @@ public final class Executor {
         let prevPreferAX = preferAX
         preferAX = false
         defer { preferAX = prevPreferAX }
-        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
+        return derived(.type(text: text)) { execute(.type(text: text), mapping: mapping) }
     }
 
     func waitFrontmost(_ pid: pid_t) -> Bool {
@@ -1047,5 +1229,118 @@ public final class Executor {
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }
         return names
+    }
+}
+
+
+/// A non-key window. Approval requires a hardware mouse-down. No default
+/// button, keyboard shortcut, accessibility action or model-generated event
+/// can approve it.
+private final class ProviderWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class ProviderChoice: NSView {
+    var choose: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard event.type == .leftMouseDown, let cg = event.cgEvent,
+              cg.getIntegerValueField(.eventSourceUnixProcessID) == 0,
+              !InjectedInput.isOurs(cg) else { return }
+        choose?()
+    }
+}
+
+/// Main-thread only. The serial command queue never waits on the UI thread.
+final class ProviderConfirmation {
+    static let shared = ProviderConfirmation()
+    private var window: NSWindow?
+    private var completion: ((ProviderApproval?) -> Void)?
+    private var timeout: DispatchWorkItem?
+    var isShowing: Bool { completion != nil }
+
+    func cancel() {
+        precondition(Thread.isMainThread)
+        finish(nil)
+    }
+
+    private func finish(_ approval: ProviderApproval?) {
+        guard let done = completion else { return }
+        completion = nil
+        timeout?.cancel()
+        timeout = nil
+        window?.orderOut(nil)
+        window = nil
+        done(approval)
+    }
+
+    func request(_ intent: ProviderIntent, clipboard: Data? = nil, element: ElementSnapshot? = nil,
+                 completion: @escaping (ProviderApproval?) -> Void) {
+        precondition(Thread.isMainThread)
+        guard self.completion == nil else { completion(nil); return }
+        self.completion = completion
+        let w = ProviderWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 370),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        w.title = "Confirmar ação do Freefall"
+        w.level = .modalPanel
+        w.isReleasedWhenClosed = false
+        w.center()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 370))
+        let heading = NSTextField(labelWithString: "Autorizar esta ação por uma vez?")
+        heading.font = .boldSystemFont(ofSize: 17)
+        heading.frame = NSRect(x: 20, y: 330, width: 480, height: 25)
+        root.addSubview(heading)
+        let scroll = NSScrollView(frame: NSRect(x: 20, y: 72, width: 480, height: 244))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let details = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 244))
+        details.isEditable = false
+        details.isSelectable = false
+        details.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        details.textContainerInset = NSSize(width: 8, height: 8)
+        details.isVerticallyResizable = true
+        details.isHorizontallyResizable = false
+        details.textContainer?.widthTracksTextView = true
+        let elementDescription = element.map {
+            "\n\nElemento\n" + ProviderInputPolicy.visible($0.role + " · " + $0.name)
+                + "\nPosição " + String(describing: $0.frame)
+        } ?? ""
+        details.string = "Destino\n" + ProviderInputPolicy.visible(intent.destination)
+            + "\n\nAção solicitada\n" + ProviderInputPolicy.visible(String(reflecting: intent.command))
+            + elementDescription + "\n\nConfira o destino e a ação. O pedido expira em 20 segundos."
+        scroll.documentView = details
+        if let clipboard, let image = NSImage(data: clipboard) {
+            scroll.frame.size.width = 260
+            let preview = NSImageView(frame: NSRect(x: 292, y: 72, width: 208, height: 244))
+            preview.imageScaling = .scaleProportionallyDown
+            preview.image = image
+            root.addSubview(preview)
+        }
+        root.addSubview(scroll)
+        func choice(_ title: String, x: Int, action: @escaping () -> Void) {
+            let view = ProviderChoice(frame: NSRect(x: CGFloat(x), y: 18, width: 145, height: 36))
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            view.layer?.cornerRadius = 6
+            let label = NSTextField(labelWithString: title)
+            label.alignment = .center
+            label.frame = NSRect(x: 0, y: 8, width: 145, height: 20)
+            view.addSubview(label)
+            view.setAccessibilityElement(false)
+            view.choose = action
+            root.addSubview(view)
+        }
+        choice("Negar", x: 190) { [weak self] in self?.finish(nil) }
+        choice("Autorizar uma vez", x: 350) { [weak self] in self?.finish(ProviderApproval(intent)) }
+        w.contentView = root
+        window = w
+        let work = DispatchWorkItem { [weak self] in self?.finish(nil) }
+        timeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        w.orderFrontRegardless()
     }
 }

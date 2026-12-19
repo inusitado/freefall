@@ -306,6 +306,42 @@ public enum BrainLaunch {
         return components.url
     }
 
+    /// The only address accepted by the installed provider-only client.
+    /// Comparing the original spelling also excludes encoded hosts and paths.
+    public static func providerOnlyEndpoint(_ value: String) -> (host: String, port: Int)? {
+        guard let c = URLComponents(string: value), c.scheme == "ws",
+              c.host == "127.0.0.1", let port = c.port, (1...65535).contains(port),
+              value == "ws://127.0.0.1:\(port)/v1/session" else { return nil }
+        return ("127.0.0.1", port)
+    }
+
+    /// Reject unknown providers and missing models before reading any key.
+    public static func providerOnlyKey(_ spec: String) -> (valid: Bool, account: String?) {
+        if spec == "fake:demo" { return (true, nil) }
+        let parts = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              String(parts[1]).range(of: #"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z"#,
+                                     options: .regularExpression) != nil else { return (false, nil) }
+        let accounts = ["openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
+                        "gemini": "GEMINI_API_KEY", "deepseek": "DEEPSEEK_API_KEY"]
+        guard let account = accounts[String(parts[0])] else { return (false, nil) }
+        return (true, account)
+    }
+
+    /// The strict child receives only basic OS settings and its selected key.
+    public static func providerOnlyEnvironment(base: [String: String], keys: [String: String],
+                                               spec: String, ownerToken: String) -> [String: String]? {
+        let selected = providerOnlyKey(spec)
+        guard selected.valid, !ownerToken.isEmpty else { return nil }
+        let allowed = Set(["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"])
+        var env = base.filter { allowed.contains($0.key) }
+        if let account = selected.account, let key = keys[account], !key.isEmpty { env[account] = key }
+        env[ownerTokenEnv] = ownerToken
+        env["FREEFALL_APP_KEYS"] = selected.account.flatMap { env[$0] == nil ? nil : $0 } ?? ""
+        env["FREEFALL_EXIT_WITH_APP"] = "1"
+        return env
+    }
+
     /// Host and port when the brain URL points at this Mac (the only case the app starts a brain).
     public static func localEndpoint(_ urlString: String) -> (host: String, port: Int)? {
         guard let u = URL(string: urlString), let host = u.host?.lowercased(),
@@ -410,25 +446,39 @@ public enum BrainLaunch {
     /// service wins over the app's default (public #1276).
     public static func command(install: Install?, bundlePath: String, uvCandidates: [String],
                                host: String, port: Int, providerSpec: String, extraArguments: [String] = [],
+                               providerOnly: Bool = ProviderOnly.enabled, allowUV: Bool = true,
                                exists: (String) -> Bool) throws -> Command {
+        if providerOnly {
+            guard host == "127.0.0.1", (1...65535).contains(port), providerOnlyKey(providerSpec).valid else {
+                throw LaunchError.notInstalled
+            }
+            let bundled = bundledPython(bundlePath: bundlePath)
+            guard exists(bundled) else { throw LaunchError.notInstalled }
+            return Command(executable: bundled, arguments: bundledFlags + [
+                "-m", "freefall.cli", "serve", "--host", host, "--port", String(port),
+                "--provider-only", "--app-provider", providerSpec
+            ], bundled: true)
+        }
         let serve = ["-m", "freefall.cli", "serve", "--host", host, "--port", String(port), "--app-provider", providerSpec]
             + extraArguments
         return try pythonCommand(serve, install: install, bundlePath: bundlePath, uvCandidates: uvCandidates,
-                                 exists: exists)
+                                 allowUV: allowUV, exists: exists)
     }
 
     /// Any `freefall-client` subcommand (Settings > Voice runs `speech-model`), with the
     /// same Python as the brain: the one bundled in the app first.
     public static func tool(install: Install?, bundlePath: String, uvCandidates: [String], arguments: [String],
                             exists: (String) -> Bool) throws -> Command {
-        try pythonCommand(["-m", "freefall.cli"] + arguments, install: install, bundlePath: bundlePath,
+        guard !ProviderOnly.enabled else { throw LaunchError.notInstalled }
+        return try pythonCommand(["-m", "freefall.cli"] + arguments, install: install, bundlePath: bundlePath,
                           uvCandidates: uvCandidates, exists: exists)
     }
 
     /// The same interpreter search for any `python ARGS` (the updater runs
     /// `-m freefall.cli update ...` with it).
     public static func pythonCommand(_ pythonArguments: [String], install: Install?, bundlePath: String,
-                                     uvCandidates: [String], exists: (String) -> Bool) throws -> Command {
+                                     uvCandidates: [String], allowUV: Bool = true, exists: (String) -> Bool) throws -> Command {
+        guard !ProviderOnly.enabled else { throw LaunchError.notInstalled }
         let cli = pythonArguments
         let bundled = bundledPython(bundlePath: bundlePath)
         if exists(bundled) {
@@ -440,7 +490,7 @@ public enum BrainLaunch {
         if let py = pythons.compactMap({ $0 }).first(where: exists) {
             return Command(executable: py, arguments: cli)
         }
-        if let root = roots.first, let uv = uvCandidates.first(where: exists) {
+        if allowUV, let root = roots.first, let uv = uvCandidates.first(where: exists) {
             return Command(executable: uv, arguments: ["run", "--quiet", "--project", root, "python"] + cli)
         }
         throw LaunchError.notInstalled

@@ -1564,6 +1564,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
+    serve.add_argument(
+        "--provider-only", action="store_true", help="restrict app sessions to the app's chosen provider"
+    )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1806,18 +1809,38 @@ def exit_with_app(stdin=None) -> None:
 def cmd_serve(args):
     from .server import serve
 
-    cfg = _config_from_args(args)
+    if getattr(args, "provider_only", False):
+        from .provider_only import make_config, prepare, prohibit_subprocesses
+
+        try:
+            if any(
+                getattr(args, name, None)
+                for name in ("provider", "decider", "stt", "config", "stt_language", "runs_dir", "pointer")
+            ):
+                raise ValueError("provider-only does not accept configuration overrides")
+            vendor = prepare(args.host, args.app_provider)
+            cfg = make_config(args.app_provider)
+            from .provider_transport import install
+
+            install(vendor)
+            prohibit_subprocesses()
+        except (ValueError, ImportError) as exc:
+            print(f"error: provider-only startup failed: {exc}", file=sys.stderr)
+            return 2
+    else:
+        cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
-    if getattr(args, "only_named_hosted", False):
+    if getattr(args, "only_named_hosted", False) and not getattr(cfg, "provider_only", False):
         from .safety.egress import keep_unnamed_local
 
         cfg.kept_local += keep_unnamed_local(cfg, "this brain sends data only to hosted services you named")
     print(interpreter_line(), flush=True)
     if cfg.provider_note:
         print(f"note: {cfg.provider_note}", flush=True)
-    for note in serve_notes(cfg):
-        print(f"note: {note}", flush=True)
+    if not getattr(cfg, "provider_only", False):
+        for note in serve_notes(cfg):
+            print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
     from .audio import local_speech

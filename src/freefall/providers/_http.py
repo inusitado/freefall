@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from ..config import _is_loopback
+from ..provider_transport import client_options
 from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
 
@@ -54,7 +55,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            **(client_options() or {"trust_env": not _is_loopback(httpx.URL(base_url).host)}),
         )
         _clients[base_url] = (loop, c)
     else:

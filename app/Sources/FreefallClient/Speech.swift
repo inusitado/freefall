@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import FreefallCore
 
 /// Spoken replies: every `say` line is spoken as it arrives.
 ///
@@ -46,7 +47,7 @@ public enum Speech {
     /// The engine for these settings, or nil when voice is off. The cloud
     /// voice needs an OpenAI key; without one the on-device voice speaks.
     public static func make(_ s: SpeechSettings, openAIKey: () -> String?) -> SpeechEngine? {
-        guard s.enabled else { return nil }
+        guard !ProviderOnly.enabled, s.enabled else { return nil }
         let local = SystemSpeech(voice: s.engine == .system ? s.voice : nil, rate: s.rate)
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             let voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"

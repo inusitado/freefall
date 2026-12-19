@@ -120,6 +120,16 @@ make_app() {
     cp ../src/freefall/model_picks.json "$app/Contents/Resources/model_picks.json"
   fi
   printf 'APPL????' > "$app/Contents/PkgInfo"
+  # The protected GUI never starts a Python from a writable checkout. The
+  # DMG pipeline stages its own runtime separately after this script.
+  if [ "$name" = Freefall ] && [ -n "${FREEFALL_EMBED_BRAIN_PYTHON:-}" ]; then
+    (
+      scratch="$(mktemp -d)"
+      trap 'rm -rf "$scratch"' EXIT
+      "$FREEFALL_EMBED_BRAIN_PYTHON" -I ../scripts/dmg_brain.py stage --app "$app" --cache "$scratch/cache"
+      "$FREEFALL_EMBED_BRAIN_PYTHON" -I ../scripts/dmg_brain.py sign --app "$app" --work "$scratch/sign"
+    )
+  fi
   if [ -n "$SIGN_ID" ]; then
     sign --force --options runtime "$TIMESTAMP" --entitlements "$ents" --sign "$SIGN_ID" "$app"
   else

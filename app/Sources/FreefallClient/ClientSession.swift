@@ -13,6 +13,7 @@ public struct SessionConfig {
     /// before anything else leaves the app. nil for any other brain: there
     /// the brain's own settings decide and this client can only be stricter.
     public var ownerToken: String?
+    public var expectedProvider: String?
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
@@ -214,7 +215,7 @@ public final class ClientSession {
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
-        connection = BrainConnection(url: config.brainURL)
+        connection = BrainConnection(url: config.brainURL, ownerToken: config.ownerToken)
         history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
@@ -288,8 +289,18 @@ public final class ClientSession {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
-                DispatchQueue.main.async { self?.userInput(d) }
+            t.onDecision = { [weak self] d, input in
+                DispatchQueue.main.async {
+                    // Let the user move to the native confirmation. Keyboard
+                    // interruption and the double-Escape kill switch remain active.
+                    if ProviderOnly.enabled, ProviderConfirmation.shared.isShowing, d == .interrupt {
+                        switch input.kind {
+                        case .mouseDown, .mouseUp, .mouseMove, .mouseDrag, .scroll: return
+                        default: break
+                        }
+                    }
+                    self?.userInput(d)
+                }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -377,6 +388,14 @@ public final class ClientSession {
             guard let proof = c.owner_proof, BrainLaunch.proofsMatch(proof, expected) else {
                 events.log("brain did not prove it is the one this app started; closing")
                 overlay?.model.showError("Another program answered as the brain")
+                events.disconnected(Self.unverifiedBrain)
+                close()
+                return false
+            }
+        }
+        if ProviderOnly.enabled {
+            guard expectedBrainProof != nil, let selected = config.expectedProvider,
+                  c.provider == selected, c.decider == "local", c.stt == "off" else {
                 events.disconnected(Self.unverifiedBrain)
                 close()
                 return false
@@ -654,6 +673,7 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
+        if ProviderOnly.enabled && config.blankFrames { return }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -842,6 +862,7 @@ public final class ClientSession {
     }
 
     func publishState(force: Bool = false) {
+        if ProviderOnly.enabled && config.blankFrames { return }
         guard mayTalk else { return }
         let front = Apps.frontmost
         let p = Displays.pointer
@@ -1238,14 +1259,62 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if ProviderOnly.enabled, backend.mode != .dryRun, backend.mode != .guide,
+           ProviderInputPolicy.needsApproval(command) {
+            let element = cmd.element.flatMap { tables.lookup(table: $0.table, n: $0.n)?.snapshot }
+            work.async { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                let clipboard: Data?
+                if case .copyRegion = command {
+                    clipboard = cmd.image.flatMap { $0.png.utf8.count <= 16_777_216 ? Data(base64Encoded: $0.png) : nil }
+                } else { clipboard = nil }
+                let intent = backend.providerIntent(command, clipboard: clipboard)
+                DispatchQueue.main.async {
+                    guard self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
+                    guard let intent else {
+                        self.finish(cmd, ExecOutcome(ok: false, error: "provider_action_unavailable", via: "none"))
+                        return
+                    }
+                    ProviderConfirmation.shared.request(intent, clipboard: clipboard, element: element) { [weak self] approval in
+                        guard let self, self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
+                        guard let approval else {
+                            self.finish(cmd, ExecOutcome(ok: false, error: "provider_action_denied", via: "none"))
+                            return
+                        }
+                        self.dispatchCommand(cmd, command: command, backend: backend, mapping: mapping,
+                                             ticket: ticket, approval: approval)
+                    }
+                }
+            }
+            return
+        }
+        dispatchCommand(cmd, command: command, backend: backend, mapping: mapping, ticket: ticket, approval: nil)
+    }
+
+    func dispatchCommand(_ cmd: WireCommand, command: Command, backend: Executor, mapping: Mapping?,
+                         ticket: UUID, approval: ProviderApproval?) {
         if command.element != nil {
-            runElement(cmd, command, backend: backend, ticket: ticket)
+            runElement(cmd, command, backend: backend, ticket: ticket, approval: approval)
             return
         }
         if case .copyRegion = command {
             // No screen point to act on, so no stale check: the picture is the
             // frame region the model chose, cut by the brain.
-            finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
+            if ProviderOnly.enabled && backend.mode != .dryRun && backend.mode != .guide {
+                work.async { [weak self] in
+                    guard let self, self.generation == ticket else { return }
+                    let png = cmd.image.flatMap { Data(base64Encoded: $0.png) }
+                    let out = backend.performApproved(approval, command: command, clipboard: png) {
+                        backend.copyPicture(png)
+                    }
+                    DispatchQueue.main.async {
+                        guard self.generation == ticket else { return }
+                        self.finish(cmd, out)
+                    }
+                }
+            } else {
+                finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
+            }
             return
         }
         // inspect posts no input, and the brain cuts its zoom from the turn's
@@ -1284,7 +1353,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let out = backend.performApproved(approval, command: command) { backend.execute(command, mapping: mapping) }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1296,7 +1365,8 @@ public final class ClientSession {
     /// never `localNote`.
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
-    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID,
+                    approval: ProviderApproval? = nil) {
         guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
             // An unknown or dropped table: the brain replans on a newer one.
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
@@ -1309,8 +1379,10 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+            let out = backend.performApproved(approval, command: command) {
+                backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                       axOnly: cmd.ax_only == true)
+            }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -1371,6 +1443,7 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        if ProviderOnly.enabled { ProviderConfirmation.shared.cancel() }
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

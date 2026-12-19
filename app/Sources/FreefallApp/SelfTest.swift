@@ -50,6 +50,17 @@ enum SelfTest {
         state.brain.logURL = out.appendingPathComponent("brain.log")
         result = ["bundle": Bundle.main.bundlePath, "port": port, "ok": false]
 
+        result["provider_only"] = ProviderOnly.enabled
+        if ProviderOnly.enabled {
+            let executor = Executor(mode: .background, poster: RecordingPoster())
+            var opened = false
+            executor.performOpen = { _, _ in opened = true; return nil }
+            let refusal = executor.execute(.open(target: "https://example.invalid/?test=synthetic"), mapping: nil)
+            let blocked = !refusal.ok && !opened && state.keyAccountsForBrain.isEmpty
+            result["unapproved_open_blocked"] = blocked
+            guard blocked else { exit(3) }
+        }
+
         // Onboarding, model page: pick the Demo model as the button does.
         let w = window(OnboardingView(state: state, flow: .walked(to: .agent)))
         state.useDemoModel()

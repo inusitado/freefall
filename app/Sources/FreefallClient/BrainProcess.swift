@@ -81,7 +81,10 @@ public final class BrainProcess {
     /// brain this object started and it still runs; never for a remote brain
     /// or one someone else started.
     public func ownerToken(for brainURL: URL) -> String? {
-        guard running, let ep = BrainLaunch.localEndpoint(brainURL.absoluteString) else { return nil }
+        guard running else { return nil }
+        let ep = ProviderOnly.enabled ? BrainLaunch.providerOnlyEndpoint(brainURL.absoluteString)
+            : BrainLaunch.localEndpoint(brainURL.absoluteString)
+        guard let ep else { return nil }
         tokenLock.lock()
         defer { tokenLock.unlock() }
         guard let o = owner, o.host == ep.host, o.port == ep.port || o.requested == ep.port else { return nil }
@@ -146,6 +149,13 @@ public final class BrainProcess {
     /// `arguments`: extra `serve` flags (voice settings); a change restarts our child too.
     public func ensure(brainURL: String, providerSpec: String, arguments: [String] = [],
                        keys: @escaping () -> [String: String], done: @escaping (Outcome) -> Void) {
+        if ProviderOnly.enabled {
+            guard BrainLaunch.providerOnlyEndpoint(brainURL) != nil,
+                  BrainLaunch.providerOnlyKey(providerSpec).valid else {
+                DispatchQueue.main.async { done(.failed("Provider-only mode requires a canonical local brain and a supported provider.")) }
+                return
+            }
+        }
         guard let ep = BrainLaunch.localEndpoint(brainURL) else {
             DispatchQueue.main.async { done(.alreadyRunning) }  // remote brain: not ours to start
             return
@@ -168,6 +178,10 @@ public final class BrainProcess {
             }
             var port = ep.port
             if Self.listening(host: ep.host, port: ep.port) {
+                if ProviderOnly.enabled {
+                    DispatchQueue.main.async { done(.failed("Provider-only mode cannot use a brain started by another process.")) }
+                    return
+                }
                 if isFreefallBrain(ep.host, ep.port) {
                     // A Freefall brain someone else runs: never given our keys.
                     DispatchQueue.main.async { done(.alreadyRunning) }
@@ -234,6 +248,7 @@ public final class BrainProcess {
             cmd = try BrainLaunch.command(
                 install: install ?? Self.readInstall(), bundlePath: bundlePath, uvCandidates: Self.uvCandidates,
                 host: host, port: port, providerSpec: providerSpec, extraArguments: arguments,
+                allowUV: !ProcessInfo.processInfo.arguments.contains("--self-test"),
                 exists: { FileManager.default.fileExists(atPath: $0) })
         } catch {
             return .failed(BrainLaunch.notInstalledMessage)
@@ -243,7 +258,15 @@ public final class BrainProcess {
         p.executableURL = URL(fileURLWithPath: cmd.executable)
         p.arguments = cmd.arguments
         let token = BrainLaunch.newOwnerToken()
-        p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token)
+        if ProviderOnly.enabled {
+            guard let env = BrainLaunch.providerOnlyEnvironment(base: baseEnvironment, keys: keys,
+                                                                spec: providerSpec, ownerToken: token) else {
+                return .failed("Provider-only mode could not prepare the selected provider.")
+            }
+            p.environment = env
+        } else {
+            p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token)
+        }
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         // The last run's log moves to brain.1.log first, so a restart after the

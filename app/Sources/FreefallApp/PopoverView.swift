@@ -33,11 +33,11 @@ struct PopoverView: View {
             if state.status == .connected {
                 sending.padding(.horizontal, 14).padding(.bottom, 10)
             }
-            if let offer = state.modelOffer {
+            if !ProviderOnly.enabled, let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
             }
             askField.padding(.horizontal, 14)
-            talkHint.padding(.horizontal, 14).padding(.top, 6)
+            if !ProviderOnly.enabled { talkHint.padding(.horizontal, 14).padding(.top, 6) }
             if let note = state.talkMovedNote ?? state.shortcutNote {
                 shortcutNotice(note, dismissable: state.talkMovedNote != nil).padding(.horizontal, 14).padding(.top, 6)
             }
@@ -162,6 +162,7 @@ struct PopoverView: View {
 
     var askField: some View {
         HStack(spacing: 8) {
+            if !ProviderOnly.enabled {
             Button { state.listening ? state.stopListening() : state.startListening() } label: {
                 ZStack {
                     Circle().fill(state.listening ? P.canopy : Color.clear)
@@ -174,6 +175,7 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
             .help("Talk: hold \(state.companion.talk.display)")
+            }
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
@@ -248,8 +250,19 @@ struct PopoverView: View {
 
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
-            liveToggle.padding(.bottom, 3)
-            ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
+            if ProviderOnly.enabled {
+                Label("Provedor único · " + state.provider, systemImage: "lock.shield")
+                if state.provider != "Demo" {
+                    Picker("Modo", selection: $state.mode) {
+                        Text("Confirmar ações").tag(InputMode.background)
+                        Text("Só orientar").tag(InputMode.guide)
+                        Text("Simular").tag(InputMode.dryRun)
+                    }.pickerStyle(.segmented)
+                }
+            } else {
+                liveToggle.padding(.bottom, 3)
+                ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
+            }
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
@@ -359,7 +372,11 @@ struct PopoverView: View {
 
     var footer: some View {
         HStack(spacing: 14) {
-            Button("History", action: openHistory).buttonStyle(LinkButton())
+            if ProviderOnly.enabled {
+                Button("Desconectar") { state.disconnectProtected() }.buttonStyle(LinkButton())
+            } else {
+                Button("History", action: openHistory).buttonStyle(LinkButton())
+            }
             Button("Settings", action: openSettings).buttonStyle(LinkButton())
             Spacer()
             Button("Quit") { NSApp.terminate(nil) }.buttonStyle(LinkButton())

@@ -14,8 +14,8 @@
 #
 # Needs macOS 14+, the Command Line Tools (Swift 6) and Python 3.11+ (or uv,
 # which fetches Python for you). Installs pinned dependencies only, into
-# .venv inside this folder. Writes one small file that tells the app where
-# its brain lives: ~/Library/Application Support/Freefall/brain.json.
+# .venv inside this folder for the CLI. The macOS app runs only its own
+# bundled Python with hash-locked dependencies.
 # Nothing is installed system-wide and no key is asked for here.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -82,19 +82,13 @@ fi
 "$VENV/bin/python" -m freefall.cli --version >/dev/null || fail "the brain did not import; see the pip output above"
 echo "    brain installed (pinned dependencies)"
 
-# Tell the app where its brain is. Paths only, never keys.
-SUPPORT="$HOME/Library/Application Support/Freefall"
-mkdir -p "$SUPPORT"
-"$VENV/bin/python" -c 'import json, sys; json.dump({"python": sys.argv[1], "root": sys.argv[2]}, open(sys.argv[3], "w"), indent=2)' \
-  "$VENV/bin/python" "$ROOT" "$SUPPORT/brain.json"
-echo "    recorded in $SUPPORT/brain.json"
-
 # ---------------------------------------------------------------- Swift app
 if [ "$APP_BUILD" = 1 ]; then
   step "Freefall.app (Swift)"
   command -v swift >/dev/null 2>&1 || fail "Swift is missing. Install the Command Line Tools: xcode-select --install"
   SWIFT_VERSION=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9]*\)\..*/\1/p' | head -1)
   [ "${SWIFT_VERSION:-0}" -ge 6 ] || fail "Swift 6 or newer is needed (found: $(swift --version 2>&1 | head -1)). Update the Command Line Tools."
+  export FREEFALL_EMBED_BRAIN_PYTHON="$VENV/bin/python"
   # A source build keeps its permissions across rebuilds unless told otherwise.
   FREEFALL_SIGNING="${FREEFALL_SIGNING:-stable}" "$ROOT/app/scripts/bundle.sh"
 fi

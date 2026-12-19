@@ -10,14 +10,29 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
-    lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+    private let ownerToken: String?
+    lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        if ProviderOnly.enabled { config.connectionProxyDictionary = [:] }
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
     public private(set) var isOpen = false
     public private(set) var sentFrames = 0
     public private(set) var sentEvents = 0
 
-    public init(url: URL) { self.url = url }
+    public init(url: URL, ownerToken: String? = nil) {
+        self.url = url
+        self.ownerToken = ownerToken
+    }
 
     public func connect() {
+        if ProviderOnly.enabled {
+            guard BrainLaunch.providerOnlyEndpoint(url.absoluteString) != nil,
+                  let ownerToken, !ownerToken.isEmpty else {
+                DispatchQueue.main.async { self.onClose?("Provider-only mode requires an owned local brain.") }
+                return
+            }
+        }
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
         task = t
@@ -71,6 +86,12 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         isOpen = false
         task = nil
         DispatchQueue.main.async { self.onClose?(why) }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                           completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(ProviderOnly.enabled ? nil : request)
     }
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {

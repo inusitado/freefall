@@ -1,3 +1,5 @@
+> **This fork changes the macOS app.** Read [Protected macOS app](docs/provider-only.md) before installing. Use `make app-adhoc` from this fork. The original downloads, setup and feature descriptions below refer to upstream. The protected GUI requires an explicit direct API selection and local approval for actions in other apps. Demo works offline.
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

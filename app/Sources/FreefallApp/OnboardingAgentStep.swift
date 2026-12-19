@@ -338,6 +338,7 @@ extension OnboardingView {
 
     /// The key check's network: an ephemeral session (no cookies, no cache).
     static func send(_ request: URLRequest) async -> Int? {
+        guard !ProviderOnly.enabled else { return nil }
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         guard let (_, response) = try? await session.data(for: request) else { return nil }

@@ -19,7 +19,7 @@ extension AppState {
     /// `done` on the main queue. Does nothing to a provider the user chose,
     /// or to one no check could beat.
     func pickFirstModel(then done: @escaping () -> Void) {
-        guard providerPickedForMe else { done(); return }
+        guard !ProviderOnly.enabled, providerPickedForMe else { done(); return }
         let fromKeys = ModelChoice.firstWorking(keySaved: keyIsSaved, chatgpt: .unchecked, ollamaModels: [])
         applyFirstModel(fromKeys)
         guard ModelChoice.mayImprove(provider: provider) else { done(); return }
@@ -62,7 +62,7 @@ extension AppState {
     /// on this Mac, with no proxy and a 1 s limit. Any failure is "none pulled".
     static func pulledOllamaModels(baseURL: String?, done: @escaping ([String]) -> Void) {
         let base = (baseURL ?? "http://127.0.0.1:11434/v1").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: base + "/models"), let host = url.host,
+        guard !ProviderOnly.enabled, let url = URL(string: base + "/models"), let host = url.host,
               ["127.0.0.1", "localhost", "::1"].contains(host.lowercased()) else {
             DispatchQueue.main.async { done([]) }
             return
