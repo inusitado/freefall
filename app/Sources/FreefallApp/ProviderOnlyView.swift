@@ -8,7 +8,26 @@ struct ProviderOnlyView: View {
     let done: () -> Void
     @ViewState private var key = KeychainDraft()
     @ViewState private var error: String?
-    @ViewState private var apps: [String] = []
+    private struct Choice: Identifiable {
+        let id: ProcessIdentity
+        let name: String
+        let path: String
+    }
+    @ViewState private var apps: [Choice] = []
+    @ViewState private var choice: ProcessIdentity?
+
+    private func reload() {
+        let own = ProcessInfo.processInfo.processIdentifier
+        apps = NSWorkspace.shared.runningApplications.compactMap { app -> Choice? in
+            guard app.activationPolicy == .regular, app.processIdentifier != own,
+                  let id = ProcessIdentity.of(app.processIdentifier), let name = app.localizedName,
+                  let path = app.bundleURL?.path else { return nil }
+            return Choice(id: id, name: name, path: path)
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if !apps.contains(where: { $0.id == choice }) { choice = nil }
+    }
+
+    private var chosenApp: Choice? { apps.first { $0.id == choice } }
     @StateObject private var permissions = PermissionsModel()
 
     private var selected: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -17,7 +36,7 @@ struct ProviderOnlyView: View {
         guard BrainLaunch.providerOnlyKey(state.providerSpec).valid else { return false }
         if selected.scripted { return true }
         return host != nil && permissions.screen && permissions.accessibility
-            && (state.captureMode == .screen || apps.contains(state.privateApp))
+            && (state.captureMode == .screen || chosenApp != nil)
     }
 
     var body: some View {
@@ -47,11 +66,14 @@ struct ProviderOnlyView: View {
                         Text("Tela inteira").tag(CaptureMode.screen)
                     }
                     if state.captureMode == .app {
-                        Picker("Aplicativo", selection: $state.privateApp) {
-                            Text("Selecione").tag("")
-                            ForEach(apps, id: \.self) { Text(verbatim: $0).tag($0) }
+                        Picker("Aplicativo", selection: $choice) {
+                            Text("Selecione").tag(nil as ProcessIdentity?)
+                            ForEach(apps) { app in
+                                Text(verbatim: "\(app.name) · PID \(app.id.pid)").tag(Optional(app.id))
+                            }
                         }
-                        Button("Atualizar lista") { apps = AppState.shareableApps() }
+                        if let chosenApp { Text(verbatim: chosenApp.path).font(.caption).textSelection(.enabled) }
+                        Button("Atualizar lista") { reload() }
                     }
                     if state.captureMode == .screen {
                         Text("Para clicar e digitar, compartilhe um único app. Com a tela inteira, você pode pedir orientações e autorizar aberturas.")
@@ -69,7 +91,7 @@ struct ProviderOnlyView: View {
             }
             .disabled(state.status == .connecting || state.status == .connected)
             if host != nil {
-                Text("Ao autorizar, o provedor poderá receber seus pedidos, imagens e textos da área compartilhada. A chave fica nas Chaves do Mac. Para trocar de provedor, desconecte primeiro.")
+                Text("Ao autorizar, o provedor poderá receber seus pedidos, imagens da tela ou das janelas do app escolhido e texto visível nelas. A chave fica nas Chaves do Mac. Para trocar de provedor, desconecte primeiro.")
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("O Demo usa uma imagem simulada, sem capturar a tela nem executar ações.")
@@ -86,12 +108,22 @@ struct ProviderOnlyView: View {
             }
         }
         .padding(28).frame(width: 560).fixedSize(horizontal: false, vertical: true)
-        .onAppear { apps = AppState.shareableApps(); permissions.poll() }
+        .onAppear { choice = state.authorizedProcess; reload(); permissions.poll() }
         .onDisappear { key = KeychainDraft(); permissions.stopPolling() }
     }
 
     private func start() {
         guard canStart else { return }
+        if !selected.scripted && state.captureMode == .app {
+            guard let app = chosenApp, ProcessIdentity.of(app.id.pid) == app.id else {
+                error = "O aplicativo mudou. Atualize a lista e escolha novamente."
+                return
+            }
+            state.privateApp = app.name
+            state.authorizedProcess = app.id
+        } else {
+            state.authorizedProcess = nil
+        }
         if let account = selected.keyAccount {
             if key.canSave {
                 guard key.save(using: { KeychainStore.save($0, account: account) }) else {
@@ -106,6 +138,8 @@ struct ProviderOnlyView: View {
             }
         }
         error = nil
+        state.authorizedSpec = state.brainProviderSpec
+        state.authorizedCapture = state.captureMode
         state.consent = Disclosure.Consent(accepted: Set(state.shownRecipients))
         state.needsDisclosure = false
         state.onboarded = true

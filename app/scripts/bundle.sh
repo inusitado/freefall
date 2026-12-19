@@ -130,6 +130,9 @@ make_app() {
       "$FREEFALL_EMBED_BRAIN_PYTHON" -I ../scripts/dmg_brain.py sign --app "$app" --work "$scratch/sign"
     )
   fi
+  if [ "$name" = Freefall ] && [ ! -d "$app/Contents/Resources/brain" ]; then
+    echo '    intermediate GUI only. Stage the bundled Python before use or run make app-adhoc.' >&2
+  fi
   if [ -n "$SIGN_ID" ]; then
     sign --force --options runtime "$TIMESTAMP" --entitlements "$ents" --sign "$SIGN_ID" "$app"
   else

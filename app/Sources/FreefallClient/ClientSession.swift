@@ -25,6 +25,7 @@ public struct SessionConfig {
     /// picks this shorter one. 10 matches the old hard cap.
     public var confirmCountdown: Double = 10
     public var capture = CaptureOptions()
+    public var authorizedProcess: ProcessIdentity?
     /// Private mode with a target app: frames, element tables, AX answers and
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
@@ -219,7 +220,7 @@ public final class ClientSession {
         history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
-            let bound = self.capturer?.bound
+            let bound = self.verifiedTarget
             guard !self.config.isPrivate || bound != nil,
                   let bundle = AXSearch.app(target: target, bound: bound)?.bundleURL?.standardizedFileURL else { return nil }
             // Only an app registered for both web schemes, never an arbitrary URL handler.
@@ -234,7 +235,7 @@ public final class ClientSession {
         // Private Drive types only while the app capture is bound to is in front.
         executor.boundTarget = { [weak self] in
             guard let self, self.config.isPrivate else { return nil }
-            return self.capturer?.bound
+            return self.verifiedTarget
         }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
@@ -349,8 +350,11 @@ public final class ClientSession {
     }
 
     func opened() {
-        let displays = Displays.all().map(Displays.info)
-        let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
+        // This handshake precedes verification of the local brain. Do not
+        // include a real app name or the user's display inventory.
+        let displays = ProviderOnly.enabled ? [] : Displays.all().map(Displays.info)
+        let target = ProviderOnly.enabled ? config.targetApp.map { _ in "Shared application" } : config.targetApp
+        let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: target,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
@@ -487,7 +491,15 @@ public final class ClientSession {
     /// Private mode: when the target app launches (or relaunches) after the
     /// session started, or the user switches Space, try capture again. Each
     /// start() binds to the new process instance (pid + start time) from scratch.
+    private var verifiedTarget: ProcessIdentity? {
+        guard let bound = capturer?.bound else { return nil }
+        if ProviderOnly.enabled && !ProviderOnly.matches(config.authorizedProcess, bound: bound,
+                                                         current: ProcessIdentity.of(bound.pid)) { return nil }
+        return bound
+    }
+
     func watchTargetApp() {
+        guard !ProviderOnly.enabled else { return }
         guard config.isPrivate, appObservers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
@@ -506,7 +518,9 @@ public final class ClientSession {
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
-        if o.targetApp == nil { o.targetApp = config.targetApp }
+        if ProviderOnly.enabled && config.captureMode == .app {
+            o.targetApp = config.authorizedProcess.map { String($0.pid) }
+        } else if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
         if o.mode == .screen, let d = Displays.containing(Displays.pointer) { o.displayID = d.id }
@@ -673,7 +687,9 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
-        if ProviderOnly.enabled && config.blankFrames { return }
+        // Accessibility trees can include occluded windows and hidden content.
+        // Protected sessions use pixels only. Do not even start an AX query.
+        guard !ProviderOnly.enabled else { return }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -728,6 +744,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
+        if ProviderOnly.enabled && config.captureMode == .app && verifiedTarget == nil { return }
         lastCaptureFailure = nil
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
@@ -758,7 +775,7 @@ public final class ClientSession {
     /// of the process instance the capture is bound to). One read at a time;
     /// the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
-        guard config.targetApp != nil, !stopped else { return }
+        guard !ProviderOnly.enabled, config.targetApp != nil, !stopped else { return }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
@@ -864,6 +881,17 @@ public final class ClientSession {
     func publishState(force: Bool = false) {
         if ProviderOnly.enabled && config.blankFrames { return }
         guard mayTalk else { return }
+        if ProviderOnly.enabled {
+            // Keep the privacy hold signal without disclosing focus, active
+            // applications, field contents, or pointer movement.
+            var state = ClientState(held: [], frontmostApp: nil, pointerX: 0, pointerY: 0)
+            state.frames_held = framesHeld?.why.rawValue
+            state.frames_held_since = framesHeld?.since
+            guard state != lastState else { return }
+            lastState = state
+            send(EventType.clientState, state)
+            return
+        }
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy || force else { return }
@@ -1268,7 +1296,7 @@ public final class ClientSession {
                 if case .copyRegion = command {
                     clipboard = cmd.image.flatMap { $0.png.utf8.count <= 16_777_216 ? Data(base64Encoded: $0.png) : nil }
                 } else { clipboard = nil }
-                let intent = backend.providerIntent(command, clipboard: clipboard)
+                let intent = backend.providerIntent(command, clipboard: clipboard, mapping: mapping)
                 DispatchQueue.main.async {
                     guard self.generation == ticket, self.inFlight?.cmd_id == cmd.cmd_id else { return }
                     guard let intent else {
@@ -1353,7 +1381,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.performApproved(approval, command: command) { backend.execute(command, mapping: mapping) }
+            let out = backend.performApproved(approval, command: command, mapping: mapping) { backend.execute(command, mapping: mapping) }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1396,7 +1424,7 @@ public final class ClientSession {
     }
 
     func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
-        var obs = out.observedJSON
+        var obs: JSONValue = ProviderOnly.enabled ? .object(["via": .string(out.via)]) : out.observedJSON
         if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
             o["planned"] = .array(out.planned.prefix(12).map { .string($0.describe) })
             obs = .object(o)

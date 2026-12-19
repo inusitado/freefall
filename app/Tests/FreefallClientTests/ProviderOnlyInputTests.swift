@@ -32,6 +32,18 @@ import Testing
         #expect(!ProviderInputPolicy.supported(.open(target: "Safari"), mode: .dryRun))
     }
 
+    @Test func onlyDirectlyAddressableActionsAreEligible() {
+        for command in [Command.move(x: 1, y: 1), .double(x: 2, y: 1), .click(x: 0, y: 1, button: .left, count: 2),
+                        .drag(x1: 0, y1: 1, x2: 2, y2: 3), .scroll(x: 1, y: 1, dx: 0, dy: 2),
+                        .press(keys: ["a"]), .pressElement(n: 1), .focusElement(n: 1), .typeElement(n: 1, text: "test")] {
+            #expect(!ProviderInputPolicy.supported(command, mode: .background))
+        }
+        let executor = Executor(mode: .background, targetApp: "Finder", poster: RecordingPoster())
+        #expect(executor.providerIntent(.type(text: "test")) == nil)
+        #expect(executor.providerIntent(.press(keys: ["return"])) == nil)
+        #expect(executor.providerIntent(.click(x: 0, y: 1, button: .left, count: 1)) == nil)
+    }
+
     @Test func visibleTextEscapesInvisibleCharactersWithoutTruncation() {
         let text = "abc\u{202E}\n\u{0000}" + String(repeating: "x", count: 2000)
         let shown = ProviderInputPolicy.visible(text)

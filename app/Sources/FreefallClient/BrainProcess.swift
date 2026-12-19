@@ -58,6 +58,7 @@ public final class BrainProcess {
     }
 
     public static func readInstall() -> BrainLaunch.Install? {
+        guard !ProviderOnly.enabled else { return nil }
         guard let d = try? Data(contentsOf: installURL) else { return nil }
         return try? JSONDecoder().decode(BrainLaunch.Install.self, from: d)
     }

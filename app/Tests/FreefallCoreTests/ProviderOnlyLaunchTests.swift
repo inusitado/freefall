@@ -10,6 +10,19 @@ import Testing
         #expect(ProviderOnly.initialChoice(saved: "OpenRouter", automatic: false) == "Demo")
     }
 
+    @Test func approvalIsForOneProcessLifetime() {
+        let selected = ProcessIdentity(pid: 140, startSec: 112, startUsec: 5)
+        let reused = ProcessIdentity(pid: 140, startSec: 112, startUsec: 6)
+        let other = ProcessIdentity(pid: 141, startSec: 112, startUsec: 5)
+        #expect(ProviderOnly.matches(selected, bound: selected, current: selected))
+        #expect(!ProviderOnly.matches(nil, bound: nil, current: nil))
+        #expect(!ProviderOnly.matches(selected, bound: nil, current: selected))
+        #expect(!ProviderOnly.matches(selected, bound: selected, current: nil))
+        #expect(!ProviderOnly.matches(selected, bound: other, current: other))
+        #expect(!ProviderOnly.matches(selected, bound: selected, current: reused))
+        #expect(!ProviderOnly.matches(selected, bound: reused, current: reused))
+    }
+
     @Test func canonicalEndpointOnly() {
         #expect(BrainLaunch.providerOnlyEndpoint("ws://127.0.0.1:8765/v1/session")?.port == 8765)
         for value in [

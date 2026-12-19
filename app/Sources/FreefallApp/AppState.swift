@@ -227,7 +227,12 @@ final class AppState: ObservableObject {
     var shownRecipients: [String] { recipients(includeLive: live || wantsLive) }
     /// Accepted, and the acceptance covers everyone who would receive data now.
     /// No frame is sent before this (connect() waits for it).
-    var disclosureAccepted: Bool { consent.covers(shownRecipients) }
+    var disclosureAccepted: Bool {
+        if ProviderOnly.enabled && brainProviderSpec != "fake:demo" {
+            guard authorizedSpec == brainProviderSpec, authorizedCapture == captureMode else { return false }
+        }
+        return consent.covers(shownRecipients)
+    }
     /// Set when something wanted to connect before the disclosure was accepted.
     @Published var needsDisclosure = false
     /// Shows the disclosure window (set by the app delegate).
@@ -672,6 +677,7 @@ final class AppState: ObservableObject {
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed, session != nil else { return }
+        if ProviderOnly.enabled { disconnectProtected(); return }
         connect()
     }
 
@@ -759,10 +765,16 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
+    var authorizedProcess: ProcessIdentity?
+    var authorizedSpec: String?
+    var authorizedCapture: CaptureMode?
     private var connectionAttempt = UUID()
 
     /// Start the local brain if needed (and allowed), then open the session.
     func disconnectProtected() {
+        authorizedProcess = nil
+        authorizedSpec = nil
+        authorizedCapture = nil
         connectionAttempt = UUID()
         reconnectWork?.cancel()
         reconnectWork = nil
@@ -802,7 +814,8 @@ final class AppState: ObservableObject {
         if ProviderOnly.enabled {
             guard autoStartBrain, BrainLaunch.providerOnlyEndpoint(brainURL) != nil,
                   BrainLaunch.providerOnlyKey(brainProviderSpec).valid,
-                  brainProviderSpec == "fake:demo" || captureMode == .screen || sharedApp != nil else {
+                  brainProviderSpec == "fake:demo" || captureMode == .screen ||
+                    (sharedApp != nil && authorizedProcess.map { ProcessIdentity.of($0.pid) == $0 } == true) else {
                 status = .off
                 failPending("Escolha um provedor e a área a compartilhar.")
                 return
@@ -986,6 +999,8 @@ final class AppState: ObservableObject {
         if ProviderOnly.enabled {
             cfg.confirmCountdown = 10
             cfg.expectedProvider = brainProviderSpec
+            cfg.authorizedProcess = authorizedProcess
+            cfg.sendsMicrophone = false
             cfg.confirmations = true
             cfg.driveConsent = false
             cfg.speech = nil

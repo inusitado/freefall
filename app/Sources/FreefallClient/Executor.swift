@@ -47,13 +47,22 @@ public struct ExecOutcome: Sendable {
 
 /// The effective destination presented to the user. The process identity prevents
 /// approval being reused after a target exits and its pid is recycled.
+struct ProviderControl: Equatable {
+    let node: AXNode
+    let snapshot: ElementSnapshot
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        CFEqual(lhs.node.element, rhs.node.element) && lhs.snapshot == rhs.snapshot
+    }
+}
+
 struct ProviderIntent: Equatable {
     let command: Command
     let destination: String
     let process: ProcessIdentity?
     let openTarget: OpenTarget?
     var clipboardDigest: Data? = nil
-    var focused: ElementSnapshot? = nil
+    var control: ProviderControl? = nil
 }
 
 final class ProviderApproval {
@@ -90,17 +99,11 @@ enum ProviderInputPolicy {
         // HID input and held input can affect a different window later.
         guard mode == .background else { return false }
         switch command {
-        case .hold, .holdMouse, .release, .releaseMouse: return false
-        case .press(let keys):
-            // System shortcuts can escape the target even when posted to a pid.
-            return keys.count == 1 && !keys.contains(where: {
-                let k = Keys.normalize($0) ?? $0.lowercased()
-                return ["cmd", "control", "option", "shift", "fn", "globe"].contains(k)
-                    || k.hasPrefix("right") || k.hasPrefix("f") && Int(k.dropFirst()) != nil
-            })
-        case .type(let text), .typeElement(_, let text):
-            return text.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "\u{2028}\u{2029}"))) == nil
-        default: return true
+        case .click(_, _, let button, let count): return button == .left && count == 1
+        case .press(let keys): return keys == ["return"] || keys == ["escape"]
+        case .type(let text):
+            return !text.isEmpty && text.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "\u{2028}\u{2029}"))) == nil
+        default: return false
         }
     }
 
@@ -303,7 +306,7 @@ public final class Executor {
 
     static func clipboardDigest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
 
-    func providerIntent(_ command: Command, clipboard: Data? = nil) -> ProviderIntent? {
+    func providerIntent(_ command: Command, clipboard: Data? = nil, mapping: Mapping? = nil) -> ProviderIntent? {
         guard ProviderInputPolicy.supported(command, mode: mode), held.isEmpty else { return nil }
         if case .open(let name) = command {
             let target: OpenTarget?
@@ -337,29 +340,77 @@ public final class Executor {
             return ProviderIntent(command: command, destination: "Área de transferência do macOS",
                                   process: nil, openTarget: nil, clipboardDigest: Self.clipboardDigest(clipboard))
         }
-        guard let process = keyTarget(), process.pid != ownPID, targetAlive(process),
+        guard let process = boundTarget(), process.pid != ownPID, targetAlive(process),
               let app = NSRunningApplication(processIdentifier: process.pid), let url = app.bundleURL else { return nil }
-        var focused: ElementSnapshot?
+        let root = AXNode.application(pid: process.pid)
+        let candidate: AXNode?
         switch command {
         case .type, .press:
-            guard let node = AXNode.application(pid: process.pid).focused,
-                  let snapshot = ElementReader.snapshot(node) else { return nil }
-            focused = snapshot
-        default: break
+            candidate = root.focused
+        case .click(let x, let y, _, _):
+            guard let mapping else { return nil }
+            let p = mapping.toGlobal(Double(x), Double(y))
+            candidate = root.element(at: CGPoint(x: p.x, y: p.y))
+        default: return nil
         }
-        let focusDescription = focused.map { "\nCampo ou controle: \($0.role) · \($0.name)" } ?? ""
-        return ProviderIntent(command: command, destination: "\(url.path) (PID \(process.pid))" + focusDescription,
-                              process: process, openTarget: nil, focused: focused)
+        guard let node = candidate, node.pid == process.pid, !node.isSecure, node.enabled,
+              let snapshot = ElementReader.snapshot(node), snapshot.pid == process.pid,
+              let window = node.node(kAXWindowAttribute), window.pid == process.pid,
+              let windowFrame = window.frame, let frame = node.frame, windowFrame.intersects(frame),
+              let primary = root.node(kAXFocusedWindowAttribute), CFEqual(window.element, primary.element)
+        else { return nil }
+        let control = ProviderControl(node: node, snapshot: snapshot)
+        let description = "\(url.path) (PID \(process.pid))\nJanela: \(window.title)\nControle: \(snapshot.role) · \(snapshot.name)"
+        return ProviderIntent(command: command, destination: description, process: process, openTarget: nil, control: control)
+    }
+
+    /// Use the approved Accessibility object itself. No coordinate-event, key
+    /// injection, previous focus, parent lookup or second write on failure.
+    private func protectedAction(_ cmd: Command, planned: [OSEvent], cursor: CGPoint?) -> ExecOutcome {
+        func failed() -> ExecOutcome { ExecOutcome(ok: false, error: "provider_destination_changed", via: "none") }
+        guard let scope = providerScope, let process = scope.process, let target = scope.control,
+              process == boundTarget(), targetAlive(process), target.node.pid == process.pid,
+              !target.node.isSecure, ElementReader.snapshot(target.node) == target.snapshot else { return failed() }
+        let node = target.node
+        let root = AXNode.application(pid: process.pid)
+        let via: String
+        let apply: () -> Bool
+        switch cmd {
+        case .click:
+            guard let cursor, let hit = root.element(at: cursor), CFEqual(hit.element, node.element) else { return failed() }
+            if node.isText {
+                via = "ax-focus"
+                apply = { node.set(kAXFocusedAttribute, kCFBooleanTrue) }
+            } else {
+                guard AXNode.pressRoles.contains(node.role), node.actions.contains(kAXPressAction) else { return failed() }
+                via = "ax-press"
+                apply = { node.perform(kAXPressAction) }
+            }
+        case .type(let text):
+            guard node.isText, node.isSettable(kAXSelectedTextAttribute),
+                  let focused = root.focused, CFEqual(focused.element, node.element) else { return failed() }
+            via = "ax-insert"
+            apply = { node.set(kAXSelectedTextAttribute, text as CFString) }
+        case .press(let keys):
+            let action = keys == ["return"] ? kAXConfirmAction : kAXCancelAction
+            guard node.actions.contains(action), let focused = root.focused,
+                  CFEqual(focused.element, node.element) else { return failed() }
+            via = "ax-confirm"
+            apply = { node.perform(action) }
+        default: return failed()
+        }
+        guard targetAlive(process), !node.isSecure, node.enabled, apply() else { return failed() }
+        return ExecOutcome(ok: true, via: via, postedAt: clock.now(), planned: planned, cursor: cursor)
     }
 
     /// Called on the work queue after the native confirmation. Re-resolve the
     /// destination and refuse if the app, URL, mode or command changed.
-    func performApproved(_ approval: ProviderApproval?, command: Command, clipboard: Data? = nil,
+    func performApproved(_ approval: ProviderApproval?, command: Command, clipboard: Data? = nil, mapping: Mapping? = nil,
                          _ body: () -> ExecOutcome) -> ExecOutcome {
         guard ProviderOnly.enabled, mode != .dryRun, mode != .guide,
               ProviderInputPolicy.needsApproval(command) else { return body() }
         guard let approval, approval.intent.command == command,
-              providerIntent(command, clipboard: clipboard) == approval.intent, providerScope == nil,
+              providerIntent(command, clipboard: clipboard, mapping: mapping) == approval.intent, providerScope == nil,
               approval.consume() else {
             return ExecOutcome(ok: false, error: "provider_confirmation_required", via: "none")
         }
@@ -404,7 +455,7 @@ public final class Executor {
         guard let previous = providerScope else { return body() }
         providerScope = ProviderIntent(command: command, destination: previous.destination,
                                      process: previous.process, openTarget: previous.openTarget,
-                                     focused: previous.focused)
+                                     control: previous.control)
         defer { providerScope = previous }
         return body()
     }
@@ -577,6 +628,7 @@ public final class Executor {
             usleep(useconds_t(max(0, ms)) * 1000)
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .inspect:
+            if ProviderOnly.enabled { return fail("provider_action_unavailable") }
             guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
             let node = AXNode.application(pid: pid).element(at: p)
             return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
@@ -584,6 +636,7 @@ public final class Executor {
             break
         }
 
+        if ProviderOnly.enabled { return protectedAction(cmd, planned: planned, cursor: cursor) }
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
